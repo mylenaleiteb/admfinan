@@ -32,6 +32,9 @@ const emptyState = () => ({
 
 let state = emptyState();
 let notesState = [];
+let listsState = [];
+const openListIds = new Set();
+const listDrafts = new Map();
 let categories = [];
 let categoryChart;
 let investmentAllocationChart;
@@ -498,6 +501,7 @@ function buildAppPayload() {
     work: workState,
     travel: travelState,
     notes: notesState,
+    lists: listsState,
     theme: document.body.classList.contains("dark") ? "dark" : "light"
   };
 }
@@ -534,6 +538,7 @@ function applyAppPayload(payload) {
   workState = normalizeWorkState(payload?.work);
   travelState = normalizeTravelState(payload?.travel);
   notesState = normalizeNotes(payload?.notes);
+  listsState = normalizeLists(payload?.lists);
   resetNoteForm();
   const savedPackingCatalog = Array.isArray(payload?.travel?.packingItems)
     ? payload.travel.packingItems.map(item => `${item?.category || "other"}\u0000${String(item?.text || "").trim().toLocaleLowerCase("pt-BR")}`)
@@ -751,6 +756,11 @@ async function signOut() {
   notesState = [];
   resetNoteForm();
   renderNotes();
+  listsState = [];
+  openListIds.clear();
+  listDrafts.clear();
+  $("listForm").reset();
+  renderLists();
   investmentState = normalizeInvestmentState(null);
   $("userSession").hidden = true;
   $("authPassword").value = "";
@@ -889,6 +899,24 @@ function bindEvents() {
     if (edit) changeNoteEditor(edit.dataset.noteEdit);
     if (remove) deleteNote(remove.dataset.noteDelete);
   });
+  $("listForm").addEventListener("submit", saveList);
+  $("savedLists").addEventListener("submit", addListItem);
+  $("savedLists").addEventListener("input", (event) => {
+    const form = event.target.closest("[data-list-add]");
+    if (form) listDrafts.set(form.dataset.listAdd, event.target.value);
+  });
+  $("savedLists").addEventListener("click", (event) => {
+    const item = event.target.closest("[data-list-item-delete]");
+    const list = event.target.closest("[data-list-delete]");
+    if (item) deleteListItem(item.dataset.listId, item.dataset.listItemDelete);
+    if (list) deleteList(list.dataset.listDelete);
+  });
+  // "toggle" não propaga; por isso é ouvido na fase de captura.
+  $("savedLists").addEventListener("toggle", (event) => {
+    const id = event.target.dataset.savedList;
+    if (event.target.open) openListIds.add(id);
+    else openListIds.delete(id);
+  }, true);
   $("clearTaskForm").addEventListener("click", resetTaskForm);
   $("taskBoard").addEventListener("click", handleTaskBoardClick);
   $("taskBoard").addEventListener("change", changeTaskStatus);
@@ -983,6 +1011,7 @@ function openSection(id) {
   if (id === "calendar") renderCalendar();
   if (id === "tasks") renderTasks();
   if (id === "notes") renderNotes();
+  if (id === "lists") renderLists();
   if (id === "travel") renderTravel();
   if (id === "work") renderWork();
 }
@@ -1008,11 +1037,10 @@ function expenseItems() {
 }
 
 function dashboardHouseExpensesTotal() {
-  const housingCategoryIds = new Set(categories
+  const houseCategoryIds = new Set(categories
     .filter(category => category.name.trim().toLocaleLowerCase("pt-BR") === "moradia")
     .map(category => category.id));
-  const housingExpenses = expenseItems().filter(item => housingCategoryIds.has(item.categoryId));
-  return sumHouseExpenses(state.houseExpenses) + sumList(housingExpenses);
+  return sumList(expenseItems().filter(item => houseCategoryIds.has(item.categoryId)));
 }
 
 function expensesByCategory() {
@@ -1029,6 +1057,7 @@ function expensesByCategory() {
 function renderAll() {
   $("currentMonthLabel").textContent = monthName();
   renderNotes();
+  renderLists();
   renderSelects();
   renderDashboard();
   renderList("incomes");
@@ -1336,7 +1365,97 @@ function renderNotes() {
         <button class="btn secondary small" type="button" data-note-edit="${escapeHTML(note.id)}">Abrir / editar</button>
         <button class="btn danger small" type="button" data-note-delete="${escapeHTML(note.id)}">Excluir</button>
       </div>
-    </article>`).join("") || '<p class="notes-empty">📝 Nenhuma anotação ainda. Escreva sua primeira nota e clique em Salvar anotação.</p>';
+    </article>`).join("") || '<p class="notes-empty">Nenhuma anotação ainda. Escreva sua primeira nota e clique em Salvar anotação.</p>';
+}
+
+function normalizeLists(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter(entry => entry && typeof entry === "object").map(entry => ({
+    id: String(entry.id || uid()),
+    name: String(entry.name || "").trim().slice(0, 120) || "Sem nome",
+    items: (Array.isArray(entry.items) ? entry.items : [])
+      .filter(item => item && typeof item === "object")
+      .map(item => ({ id: String(item.id || uid()), text: String(item.text || "").trim().slice(0, 500) }))
+      .filter(item => item.text)
+  }));
+}
+
+function saveList(event) {
+  event.preventDefault();
+  const name = $("listName").value.trim().slice(0, 120);
+  if (!name) {
+    $("listFeedback").textContent = "Escreva o nome da lista antes de salvar.";
+    $("listName").focus();
+    return;
+  }
+  const items = $("listItems").value.split(/\r?\n/)
+    .map(text => text.trim().slice(0, 500))
+    .filter(Boolean)
+    .map(text => ({ id: uid(), text }));
+  listsState.unshift({ id: uid(), name, items });
+  saveAll();
+  $("listForm").reset();
+  $("listFeedback").textContent = `Lista “${name}” salva.`;
+  renderLists();
+}
+
+function addListItem(event) {
+  event.preventDefault();
+  const id = event.target.dataset.listAdd;
+  const list = listsState.find(entry => entry.id === id);
+  const text = String(listDrafts.get(id) || "").trim().slice(0, 500);
+  if (!list || !text) return;
+  list.items.push({ id: uid(), text });
+  listDrafts.delete(id);
+  saveAll();
+  renderLists();
+  $(`listAdd-${id}`)?.focus();
+}
+
+function deleteListItem(listId, itemId) {
+  const list = listsState.find(entry => entry.id === listId);
+  if (!list) return;
+  list.items = list.items.filter(item => item.id !== itemId);
+  saveAll();
+  renderLists();
+  $(`listSummary-${listId}`)?.focus();
+}
+
+function deleteList(id) {
+  const list = listsState.find(entry => entry.id === id);
+  if (!list) return;
+  confirmAction("Excluir lista", `Deseja excluir “${list.name}” e todos os seus itens? Esta ação não pode ser desfeita.`, () => {
+    listsState = listsState.filter(entry => entry.id !== id);
+    openListIds.delete(id);
+    listDrafts.delete(id);
+    saveAll();
+    renderLists();
+    toast("Lista excluída.");
+  });
+}
+
+function renderLists() {
+  $("listCount").textContent = `${listsState.length} ${listsState.length === 1 ? "lista" : "listas"}`;
+  $("savedLists").innerHTML = listsState.map(list => {
+    const id = escapeHTML(list.id);
+    return `
+    <details class="saved-list" data-saved-list="${id}"${openListIds.has(list.id) ? " open" : ""}>
+      <summary id="listSummary-${id}">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        <span class="saved-list-name">${escapeHTML(list.name)}</span>
+        <span class="muted">${list.items.length} ${list.items.length === 1 ? "item" : "itens"}</span>
+      </summary>
+      <div class="saved-list-body">
+        ${list.items.length ? `<ul>${list.items.map(item => `
+          <li><span>${escapeHTML(item.text)}</span><button class="btn danger small" type="button" data-list-id="${id}" data-list-item-delete="${escapeHTML(item.id)}" aria-label="Excluir ${escapeHTML(item.text)}">Excluir</button></li>`).join("")}</ul>` : '<p class="muted">Esta lista está vazia. Adicione o primeiro item abaixo.</p>'}
+        <form class="saved-list-add" data-list-add="${id}">
+          <input id="listAdd-${id}" maxlength="500" required autocomplete="off" placeholder="Novo item" aria-label="Novo item em ${escapeHTML(list.name)}" value="${escapeHTML(listDrafts.get(list.id) || "")}" />
+          <button class="btn" type="submit">Adicionar</button>
+        </form>
+        <button class="btn danger small" type="button" data-list-delete="${id}">Excluir lista</button>
+      </div>
+    </details>`;
+  }).join("") || '<p class="notes-empty">Nenhuma lista ainda. Dê um nome, escreva os itens e clique em Salvar lista.</p>';
 }
 
 function saveTask(event) {
@@ -1489,7 +1608,7 @@ function renderPackingList() {
     );
     const groupWidth = (itemColumns.length * 230) + ((itemColumns.length - 1) * 16);
     return `<section class="packing-group" style="--packing-columns: ${itemColumns.length}; --packing-width: ${groupWidth}px">
-      <header><strong>${config.label}</strong><span>${config.icon}</span></header>
+      <header><strong>${config.label}</strong></header>
       <div class="packing-group-columns">
         ${itemColumns.map(column => `<div class="packing-group-items">${column.map(item => `
           <div class="packing-item${item.packed ? " packed" : ""}">
@@ -1646,16 +1765,16 @@ function renderDashboard() {
   $("dashIncome").textContent = money(t.income);
   $("dashExpense").textContent = money(t.expense);
   $("dashBalance").textContent = money(t.balance);
+  $("dashBalance").className = t.balance < 0 ? "is-negative" : "";
   $("dashFixed").textContent = money(t.fixed);
-  $("dashHouseExpenses").textContent = money(dashboardHouseExpensesTotal());
+  $("dashVariable").textContent = money(t.variable);
   renderHouseAnalysis();
   renderExpenseTypePercentages();
 }
 
 function renderHouseAnalysis() {
-  const house = state.house || emptyState().house;
-  const incomeTotal = Number(house.income1 || 0) + Number(house.income2 || 0);
-  const houseTotal = sumHouseExpenses(state.houseExpenses);
+  const incomeTotal = totals().income;
+  const houseTotal = dashboardHouseExpensesTotal();
   const ratio = incomeTotal > 0 ? (houseTotal / incomeTotal) * 100 : 0;
 
   $("houseAnalysis").innerHTML = `
@@ -1667,7 +1786,7 @@ function renderHouseAnalysis() {
       <div><span>Renda total</span><strong>${money(incomeTotal)}</strong></div>
       <div><span>Despesas da casa</span><strong>${money(houseTotal)}</strong></div>
     </div>
-    <p class="muted">${incomeTotal > 0 ? "Cálculo: despesas da casa ÷ renda total do rateio." : "Informe as rendas no rateio da casa para calcular o percentual."}</p>
+    <p class="muted">${incomeTotal > 0 ? "Cálculo: despesas fixas e variáveis da categoria Moradia ÷ total de entradas." : "Cadastre suas entradas para calcular o percentual."}</p>
   `;
 }
 
@@ -1737,8 +1856,8 @@ function renderList(moduleKey) {
     const category = categoryById(item.categoryId);
     return `<tr>
       <td>${escapeHTML(item.name)}</td>
-      <td><strong>${money(item.value)}</strong></td>
-      <td><span class="category-chip" style="background:${category.color}">${category.icon} ${escapeHTML(category.name)}</span></td>
+      <td class="num"><strong>${money(item.value)}</strong></td>
+      <td><span class="category-chip" style="--chip:${category.color}">${category.icon} ${escapeHTML(category.name)}</span></td>
       ${isExpense ? `<td>${formatDateBR(item.createdAt)}</td><td>
         <label class="paid-check" title="Marcar como pago">
           <input type="checkbox" ${item.paid ? "checked" : ""} onchange="togglePaid('${moduleKey}', '${item.id}')" />
@@ -1790,8 +1909,8 @@ function renderSupermarketExpenses() {
   const list = state.supermarketExpenses || [];
   const rows = list.map(item => `
     <tr>
-      <td><strong>${money(item.value)}</strong></td>
       <td>${labelSupermarketPayment(item.payment)}</td>
+      <td class="num"><strong>${money(item.value)}</strong></td>
       <td><div class="actions">
         <button class="btn secondary small" onclick="editSupermarketExpense('${item.id}')">Editar</button>
         <button class="btn danger small" onclick="deleteSupermarketExpense('${item.id}')">Excluir</button>
@@ -1981,7 +2100,7 @@ function renderWork() {
     return `<tr>
       <td class="work-month">${monthLabel}${salary ? `<small>Ciclo ${workCycleLabel(salary.competence)}</small>` : ""}</td>
       <td>${paymentDate}</td>
-      <td><strong>${salary ? money(salary.value) : "—"}</strong></td>
+      <td class="num"><strong>${salary ? money(salary.value) : "—"}</strong></td>
       <td>${salary ? `<button class="btn secondary small" type="button" data-work-salary="${salary.receiptMonth}">Editar</button>` : ""}</td>
     </tr>`;
   }).join("");
@@ -2099,7 +2218,7 @@ function renderCategories() {
     const usage = [...state.incomes, ...expenseItems()].filter(item => item.categoryId === c.id).length;
     return `<article class="category-item">
       <div class="row-between">
-        <span class="category-chip" style="background:${c.color}">${c.icon} ${escapeHTML(c.name)}</span>
+        <span class="category-chip" style="--chip:${c.color}">${c.icon} ${escapeHTML(c.name)}</span>
         <span class="muted">${usage} registros</span>
       </div>
       <div class="actions">
@@ -3305,29 +3424,101 @@ function importInvestmentBackup(event) {
   reader.readAsText(file);
 }
 
+// Escreve o valor ao lado de cada barra do gráfico de categorias.
+const barValueLabels = {
+  id: "barValueLabels",
+  afterDatasetsDraw(chart, args, options) {
+    const { ctx } = chart;
+    ctx.save();
+    ctx.font = options.font;
+    ctx.fillStyle = options.color;
+    ctx.textBaseline = "middle";
+    chart.getDatasetMeta(0).data.forEach((bar, index) => {
+      ctx.fillText(money(chart.data.datasets[0].data[index]), bar.x + 8, bar.y);
+    });
+    ctx.restore();
+  }
+};
+
 function renderCharts() {
   if (!window.Chart) return;
 
-  const categoryItems = expensesByCategory();
+  const categoryItems = expensesByCategory().sort((a, b) => b.spent - a.spent);
+  const canvas = $("categoryChart");
+  const box = canvas.parentElement;
 
   if (categoryChart) categoryChart.destroy();
+  categoryChart = null;
 
-  categoryChart = new Chart($("categoryChart"), {
-    type: "pie",
+  box.hidden = !categoryItems.length;
+  $("categoryChartEmpty").hidden = categoryItems.length > 0;
+  if (!categoryItems.length) return;
+
+  const styles = getComputedStyle($("dashboard"));
+  const color = name => styles.getPropertyValue(name).trim();
+  const values = categoryItems.map(item => money(item.spent));
+  const longestValue = Math.max(...values.map(value => value.length));
+  const maxLabel = innerWidth <= 760 ? 15 : 24;
+
+  box.style.height = `${categoryItems.length * 34 + 8}px`;
+  canvas.setAttribute("aria-label", `Gastos por categoria: ${categoryItems.map((item, index) => `${item.name}, ${values[index]}`).join("; ")}`);
+
+  const chart = new Chart(canvas, {
+    type: "bar",
     data: {
-      labels: categoryItems.length ? categoryItems.map(item => `${item.icon} ${item.name}`) : ["Sem despesas"],
+      labels: categoryItems.map(item => `${item.icon} ${item.name}`),
       datasets: [{
-        data: categoryItems.length ? categoryItems.map(item => item.spent) : [1],
-        backgroundColor: categoryItems.length ? categoryItems.map(item => item.color) : ["#dbe7ec"],
-        borderWidth: 0
+        data: categoryItems.map(item => item.spent),
+        backgroundColor: color("--primary"),
+        barThickness: 12
       }]
     },
     options: {
+      indexAxis: "y",
       responsive: true,
       maintainAspectRatio: false,
-      plugins: { legend: { position: "bottom" } }
-    }
+      animation: false,
+      layout: { padding: { right: longestValue * 7.5 + 12 } },
+      interaction: { mode: "index", axis: "y", intersect: false },
+      scales: {
+        x: { display: false, beginAtZero: true },
+        y: {
+          grid: { display: false },
+          border: { color: color("--border") },
+          ticks: {
+            autoSkip: false,
+            color: color("--text"),
+            font: { family: "Archivo, Arial, sans-serif", size: 13 },
+            callback(value) {
+              const label = Array.from(this.getLabelForValue(value));
+              return label.length > maxLabel ? `${label.slice(0, maxLabel - 1).join("")}…` : label.join("");
+            }
+          }
+        }
+      },
+      plugins: {
+        legend: { display: false },
+        barValueLabels: { color: color("--text"), font: "600 13px Archivo, Arial, sans-serif" },
+        tooltip: {
+          displayColors: false,
+          cornerRadius: 0,
+          backgroundColor: color("--text"),
+          titleColor: color("--bg"),
+          bodyColor: color("--bg"),
+          titleFont: { family: "Archivo, Arial, sans-serif", size: 13 },
+          bodyFont: { family: "Archivo, Arial, sans-serif", size: 13 },
+          callbacks: { label: context => money(context.raw) }
+        }
+      }
+    },
+    plugins: [barValueLabels]
   });
+  categoryChart = chart;
+
+  // O canvas não se redesenha sozinho quando a fonte termina de carregar.
+  if (document.fonts?.status === "loading") {
+    document.fonts.ready.then(() => { if (categoryChart === chart) chart.update(); });
+  }
 }
 
 function toggleTheme() {

@@ -64,7 +64,7 @@ test('deletion and discarding unsaved changes require confirmation', () => {
 test('notes persist outside monthly state in the account payload', () => {
   const { context } = setup();
   Object.assign(context, {
-    activeMonthKey: '2026-09', state: {}, categories: [], investmentState: {}, workState: {}, travelState: {},
+    activeMonthKey: '2026-09', listsState: [], state: {}, categories: [], investmentState: {}, workState: {}, travelState: {},
     document: { body: { classList: { contains: () => false } } }
   });
   vm.runInContext(source.slice(source.indexOf('function buildAppPayload('), source.indexOf('function legacyLocalPayload(')), context);
